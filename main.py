@@ -12,10 +12,11 @@ llm = LLM(
 )
 
 # ─── AGENTS ──────────────────────────────────────────────────
-inspector = Agent(
-    role='Quality Inspector',
-    goal='Run the detect_defects tool and report its exact output only.',
-    backstory='You only report tool outputs. You never add extra analysis.',
+
+vision_agent = Agent(
+    role='Vision Agent',
+    goal='Run detect_defects tool and report exact output only.',
+    backstory='Machine vision system. Only calls tools and reports raw output.',
     tools=[detect_defects],
     llm=llm,
     allow_delegation=False,
@@ -23,10 +24,25 @@ inspector = Agent(
     max_retry_limit=1
 )
 
-executor = Agent(
-    role='G-Code Expert',
-    goal='Create secure corrections based on inspector output.',
-    backstory='Expert in machine control and G-code commands.',
+decision_agent = Agent(
+    role='Decision Agent',
+    goal='Analyze defect severity and decide the exact G-code correction needed.',
+    backstory="""You are an AI decision engine for additive manufacturing.
+    Rules:
+    - Score > 50 (HIGH severity): use LASER_POWER with value 200
+    - Score > 20 (MEDIUM severity): use LASER_POWER with value 150
+    - No defect: recommend No Action""",
+    tools=[],  # pure reasoning, no tools
+    llm=llm,
+    allow_delegation=False,
+    max_iter=3,
+    max_retry_limit=1
+)
+
+control_agent = Agent(
+    role='Control Agent',
+    goal='Execute the G-code correction decided by the Decision Agent.',
+    backstory='Machine control system. Executes corrections and logs them securely.',
     tools=[generate_secure_gcode],
     llm=llm,
     allow_delegation=False,
@@ -34,69 +50,53 @@ executor = Agent(
     max_retry_limit=1
 )
 
-print("\n--- STARTING AEGIS-AM LOOP ---\n")
-
-# ─── IMAGE SELECTION ─────────────────────────────────────────
-choice = input("Test which image? (1 = bad, 2 = good): ").strip()
-image_path = "stream_input/good/goodphoto1.jpg" if choice == "2" else "stream_input/defect/badphoto1.jpg"
-
 # ─── TASKS ───────────────────────────────────────────────────
+
 task1 = Task(
-    description=f"""You MUST call the detect_defects tool immediately with image_path='{image_path}'.
-    Do not think. Do not analyse. Just call the tool and return its exact output.""",
-    expected_output="The exact raw output from the detect_defects tool.",
-    agent=inspector
+    description=f"""Call detect_defects tool with image_path='{"stream_input/defect/badphoto2.jpg"}'.
+    Return ONLY the exact tool output. Nothing else.""",
+    expected_output="Exact output from detect_defects tool.",
+    agent=vision_agent
 )
 
 task2 = Task(
-    description="""Read the inspector's output carefully.
-    - If it contains 'DEFECT': call generate_secure_gcode with the correction and value you are given.
-    - If it contains 'Normal': output exactly 'All Clear' and do NOT call any tool.""",
-    expected_output="Either the G-code command and hash, or exactly 'All Clear'.",
+    description="""Read the vision agent's output.
+    Decide the correction:
+    - 'DEFECT' + HIGH (score > 50): recommend LASER_POWER=200
+    - 'DEFECT' + MEDIUM (score > 20): recommend LASER_POWER=150
+    - 'Normal': recommend No Action
+    Output your recommendation clearly as: CORRECTION=X VALUE=Y""",
+    expected_output="Clear recommendation like: CORRECTION=LASER_POWER VALUE=150",
     context=[task1],
-    agent=executor
+    agent=decision_agent
+)
+
+task3 = Task(
+    description="""Read the decision agent's recommendation.
+    - If CORRECTION and VALUE given: call generate_secure_gcode with those values
+    - If 'No Action': output exactly 'All Clear'""",
+    expected_output="G-code command with hash, or 'All Clear'.",
+    context=[task2],
+    agent=control_agent
 )
 
 # ─── CREW ────────────────────────────────────────────────────
 crew = Crew(
-    agents=[inspector, executor],
-    tasks=[task1, task2],
+    agents=[vision_agent, decision_agent, control_agent],
+    tasks=[task1, task2, task3],
     verbose=True,
     max_rpm=10
 )
 
 crew.kickoff()
 
-# ─── OLLAMA DECIDES CORRECTION ───────────────────────────────
+# ─── FINAL REPORT ────────────────────────────────────────────
 defect_found = tools.last_score > 20
-ai_decision = None
 
-if defect_found:
-    print("\n🤖 Asking Ollama to decide the best G-code correction...\n")
-
-    defect_report = (
-        f"Anomaly score: {tools.last_score:.2f}. "
-        f"Severity: {'HIGH' if tools.last_score > 50 else 'MEDIUM'}."
-    )
-
-    ai_decision = ai_decide_correction(defect_report)
-    print(f"✅ Ollama decided:")
-    print(f"   Correction : {ai_decision['correction']}")
-    print(f"   Value      : {ai_decision['value']}")
-    print(f"   Reason     : {ai_decision['reason']}")
-
-    # Apply the Ollama-decided correction
-    generate_secure_gcode(
-        correction=ai_decision["correction"],
-        value=ai_decision["value"]
-    )
-
-# ─── FINAL REPORT ────────────────────────────────────────────
-# ─── FINAL REPORT ────────────────────────────────────────────
 print("\n" + "="*50)
 print("        AEGIS-AM INSPECTION REPORT")
 print("="*50)
-print(f"Image    : {image_path}")
+print(f"Image    : {"stream_input/defect/badphoto1.jpg"}")
 print(f"Status   : {'⚠️  DEFECT DETECTED' if defect_found else '✅ ALL CLEAR'}")
 print(f"Score    : {tools.last_score:.2f}")
 print(f"Severity : {'HIGH' if tools.last_score > 50 else 'MEDIUM' if tools.last_score > 20 else 'NONE'}")
